@@ -22,9 +22,9 @@ A complete replacement backend, web encoder/scanner, and APK endpoint patcher fo
 ### 1. Start the Replacement Server
 ```bash
 pip install cryptography pillow
-python tag_replacement_server.py --host 0.0.0.0 --port 516
+python3 tag_replacement_server.py --host 0.0.0.0 --port 516 --admin-port 517 --user user --password pass
 ```
-Open the web panel at `http://127.0.0.1:516/` to create tags, download scannable SVG codes, and select up to 3 Featured Items.
+Open the web panel at `http://127.0.0.1:517/` to create tags, download scannable SVG codes, and select up to 3 Featured Items.
 
 ### 2. Patch the APK (Requires `apktool` in `PATH`)
 ```bash
