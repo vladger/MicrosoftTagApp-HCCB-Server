@@ -24,7 +24,10 @@ Usage:
 import argparse
 import base64
 import datetime as dt
+import hmac
 import html
+import os
+import threading
 import io
 import json
 import re
@@ -326,6 +329,7 @@ def is_entry_expired(entry: dict) -> bool:
 class TagStore:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
+        self._lock = threading.Lock()
         self.data = {"next_prefix": 1, "next_code": 1, "links": {}}
         if db_path.exists():
             try:
@@ -336,7 +340,8 @@ class TagStore:
             self.save()
 
     def save(self) -> None:
-        self.db_path.write_text(json.dumps(self.data, indent=2), encoding="utf-8")
+        with self._lock:
+            self.db_path.write_text(json.dumps(self.data, indent=2), encoding="utf-8")
 
     def add_link(
         self,
@@ -735,8 +740,9 @@ ADMIN_HTML = """<!DOCTYPE html>
 </html>"""
 
 
-def make_handler(store: TagStore):
-    class TagHandler(BaseHTTPRequestHandler):
+def make_app_handler(store: TagStore):
+    """Public handler for the Microsoft Tag Android app (no Web UI)."""
+    class AppTagHandler(BaseHTTPRequestHandler):
         def _send(self, code: int, body: bytes, ctype: str) -> None:
             self.send_response(code)
             self.send_header("Content-Type", ctype)
@@ -749,20 +755,6 @@ def make_handler(store: TagStore):
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
             host_header = self.headers.get("Host", "")
-
-            if path == "/":
-                self._send(200, ADMIN_HTML.encode("utf-8"), "text/html; charset=utf-8")
-                return
-
-            if path == "/api/links":
-                self._send(200, json.dumps(store.list_links()).encode("utf-8"), "application/json")
-                return
-
-            m_svg = re.fullmatch(r"/api/hccb/(\d{5})_(\d{10})\.svg", path)
-            if m_svg:
-                svg = render_hccb_svg(int(m_svg.group(1)), int(m_svg.group(2)))
-                self._send(200, svg.encode("utf-8"), "image/svg+xml")
-                return
 
             m_icon = re.fullmatch(r"/api/icon/(\d{5})_(\d{10})\.png", path)
             if m_icon:
@@ -790,7 +782,6 @@ def make_handler(store: TagStore):
                 self._send(200, build_help_html(section), "text/html; charset=utf-8")
                 return
 
-            # Resolution endpoints: /R/2/T.aspx, /R/2/T/E.aspx, /Debug/Tag/<tid>.aspx
             tid = None
             if path.startswith("/R/"):
                 c_param = qs.get("C", [""])[0]
@@ -822,7 +813,65 @@ def make_handler(store: TagStore):
 
             self._send(404, b"Not Found", "text/plain")
 
+    return AppTagHandler
+
+
+def make_admin_handler(store: TagStore, admin_user: str, admin_pass: str):
+    """Authenticated Web UI handler running on a separate port."""
+    expected_token = base64.b64encode(f"{admin_user}:{admin_pass}".encode("utf-8")).decode("ascii")
+
+    class AdminTagHandler(BaseHTTPRequestHandler):
+        def _send(self, code: int, body: bytes, ctype: str) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _check_auth(self) -> bool:
+            auth = self.headers.get("Authorization", "")
+            if auth.startswith("Basic "):
+                token = auth[6:].strip()
+                if hmac.compare_digest(token, expected_token):
+                    return True
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="Microsoft Tag Admin"')
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", "12")
+            self.end_headers()
+            self.wfile.write(b"Unauthorized")
+            return False
+
+        def do_GET(self) -> None:
+            if not self._check_auth():
+                return
+            path = urllib.parse.urlparse(self.path).path
+
+            if path == "/":
+                self._send(200, ADMIN_HTML.encode("utf-8"), "text/html; charset=utf-8")
+                return
+
+            if path == "/api/links":
+                self._send(200, json.dumps(store.list_links()).encode("utf-8"), "application/json")
+                return
+
+            m_svg = re.fullmatch(r"/api/hccb/(\d{5})_(\d{10})\.svg", path)
+            if m_svg:
+                svg = render_hccb_svg(int(m_svg.group(1)), int(m_svg.group(2)))
+                self._send(200, svg.encode("utf-8"), "image/svg+xml")
+                return
+
+            m_icon = re.fullmatch(r"/api/icon/(\d{5})_(\d{10})\.png", path)
+            if m_icon:
+                png = render_hccb_icon_png(int(m_icon.group(1)), int(m_icon.group(2)))
+                self._send(200, png, "image/png")
+                return
+
+            self._send(404, b"Not Found", "text/plain")
+
         def do_POST(self) -> None:
+            if not self._check_auth():
+                return
             if self.path == "/api/links":
                 length = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
@@ -846,6 +895,8 @@ def make_handler(store: TagStore):
             self._send(404, b"Not Found", "text/plain")
 
         def do_DELETE(self) -> None:
+            if not self._check_auth():
+                return
             if self.path.startswith("/api/links/"):
                 tid = self.path.split("/")[-1]
                 ok = store.delete_link(tid)
@@ -853,22 +904,38 @@ def make_handler(store: TagStore):
                 return
             self._send(404, b"Not Found", "text/plain")
 
-    return TagHandler
+    return AdminTagHandler
+
+
+def make_handler(store: TagStore):
+    """Backward-compatible alias returning the public AppTagHandler."""
+    return make_app_handler(store)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Microsoft Tag Replacement Resolution Server")
-    parser.add_argument("--host", default="0.0.0.0")
-    parser.add_argument("--port", type=int, default=516)
-    parser.add_argument("--db", default="tag_links.json")
+    parser.add_argument("--host", default="0.0.0.0", help="Bind host for the app resolution server")
+    parser.add_argument("--port", type=int, default=516, help="Port for the app resolution server (default: 516)")
+    parser.add_argument("--admin-host", default="0.0.0.0", help="Bind host for the Web UI (default: 0.0.0.0)")
+    parser.add_argument("--admin-port", type=int, default=517, help="Separate port for the Web UI (default: 517)")
+    parser.add_argument("--user", default=os.environ.get("TAG_ADMIN_USER", "admin"), help="Basic Auth username (default: admin)")
+    parser.add_argument("--password", default=os.environ.get("TAG_ADMIN_PASS", "tagadmin"), help="Basic Auth password (default: tagadmin)")
+    parser.add_argument("--db", default="tag_links.json", help="JSON database path")
     args = parser.parse_args()
 
+    if args.admin_port == args.port:
+        raise SystemExit("Error: --admin-port must be different from --port.")
+
     store = TagStore(Path(args.db))
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(store))
-    display_host = "127.0.0.1" if args.host == "0.0.0.0" else args.host
-    print(f"Microsoft Tag Replacement Server listening on http://{args.host}:{args.port}")
-    print(f"Web interface launched at http://{display_host}:{args.port}/")
-    server.serve_forever()
+    app_server = ThreadingHTTPServer((args.host, args.port), make_app_handler(store))
+    admin_server = ThreadingHTTPServer((args.admin_host, args.admin_port), make_admin_handler(store, args.user, args.password))
+
+    threading.Thread(target=admin_server.serve_forever, daemon=True).start()
+
+    display_admin = "127.0.0.1" if args.admin_host == "0.0.0.0" else args.admin_host
+    print(f"Microsoft Tag Resolution Server listening on http://{args.host}:{args.port}")
+    print(f"Web interface launched at http://{display_admin}:{args.admin_port}/ (Basic Auth user: {args.user})")
+    app_server.serve_forever()
 
 
 if __name__ == "__main__":
