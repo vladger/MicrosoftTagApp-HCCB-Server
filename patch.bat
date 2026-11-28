@@ -1,0 +1,1 @@
+python patch_tag_apk.py --apk tag.apk --url http://192.168.0.71:516
