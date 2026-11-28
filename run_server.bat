@@ -1,1 +1,1 @@
-python tag_replacement_server.py --host 0.0.0.0 --port 516 --admin-port 517 --user user --password k3m3r0v0
+python tag_replacement_server.py --host 0.0.0.0 --port 516 --admin-port 517 --user user --password pass
